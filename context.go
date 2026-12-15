@@ -5,9 +5,13 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
+	"maps"
 	"mime/multipart"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -15,13 +19,14 @@ import (
 
 // Ctx wraps a request with helpers for clean handler code.
 type Ctx struct {
-	Request    *http.Request
-	Writer     http.ResponseWriter
-	params     map[string]string
-	store      map[string]any
-	written    bool
-	statusCode int
-	requestID  string
+	Request        *http.Request
+	Writer         http.ResponseWriter
+	params         map[string]string
+	store          map[string]any
+	written        bool
+	statusCode     int
+	requestID      string
+	trustedProxies []netip.Prefix
 }
 
 // Param returns a path parameter by name.
@@ -207,37 +212,54 @@ func (c *Ctx) Bind(v any) error {
 
 	switch {
 	case strings.HasPrefix(contentType, "application/json"):
-		if err := json.NewDecoder(c.Request.Body).Decode(v); err != nil {
-			if err.Error() == "EOF" {
-				return &BindError{Message: "empty request body"}
-			}
-			return &BindError{Message: "invalid JSON: " + err.Error()}
-		}
-		return nil
+		return bindJSON(c.Request.Body, v)
 
 	case strings.HasPrefix(contentType, "application/x-www-form-urlencoded"):
 		if err := c.Request.ParseForm(); err != nil {
-			return &BindError{Message: "invalid form data: " + err.Error()}
+			return invalidBody("invalid form data", err)
 		}
 		return bindForm(c.Request.Form, v)
 
 	case strings.HasPrefix(contentType, "multipart/form-data"):
 		if err := c.Request.ParseMultipartForm(32 << 20); err != nil { // 32MB max
-			return &BindError{Message: "invalid multipart data: " + err.Error()}
+			return invalidBody("invalid multipart data", err)
 		}
 		return bindForm(c.Request.Form, v)
 
 	default:
 		// Default to JSON for backwards compatibility
-		if err := json.NewDecoder(c.Request.Body).Decode(v); err != nil {
-			if err.Error() == "EOF" {
-				return &BindError{Message: "empty request body"}
-			}
-			return &BindError{Message: "invalid JSON: " + err.Error()}
-		}
-		return nil
+		return bindJSON(c.Request.Body, v)
 	}
 }
+
+func bindJSON(body io.Reader, dest any) error {
+	err := json.NewDecoder(body).Decode(dest)
+	if errors.Is(err, io.EOF) {
+		return &BindError{Message: "empty request body"}
+	}
+	if err != nil {
+		return invalidBody("invalid JSON", err)
+	}
+	return nil
+}
+
+func invalidBody(message string, cause error) error {
+	bindErr := &BindError{Message: message + ": " + cause.Error()}
+	var limit *http.MaxBytesError
+	if errors.As(cause, &limit) {
+		// Let body-limit middleware recognize this error without changing
+		// the public fields of BindError or its message.
+		return &bodyLimitBindError{BindError: bindErr, limit: limit}
+	}
+	return bindErr
+}
+
+type bodyLimitBindError struct {
+	*BindError
+	limit *http.MaxBytesError
+}
+
+func (e *bodyLimitBindError) Unwrap() []error { return []error{e.BindError, e.limit} }
 
 // bindForm binds form values to a struct using json tags.
 func bindForm(form url.Values, v any) error {
@@ -291,10 +313,14 @@ func (c *Ctx) RequestID() string {
 	return c.requestID
 }
 
-// ClientIP extracts the client IP intelligently.
+// ClientIP returns the client address. Configure SetTrustedProxies before
+// relying on forwarding headers for authorization or rate limiting.
 func (c *Ctx) ClientIP() string {
 	if c.Request == nil {
 		return ""
+	}
+	if c.trustedProxies != nil {
+		return c.clientIPWithTrustedProxies()
 	}
 	if xff := c.Request.Header.Get("X-Forwarded-For"); xff != "" {
 		if i := strings.Index(xff, ","); i > 0 {
@@ -315,6 +341,54 @@ func (c *Ctx) ClientIP() string {
 		return addr[:i]
 	}
 	return addr
+}
+
+func (c *Ctx) clientIPWithTrustedProxies() string {
+	peer := c.Request.RemoteAddr
+	if host, _, err := net.SplitHostPort(peer); err == nil {
+		peer = host
+	}
+	ip, err := netip.ParseAddr(peer)
+	if err != nil || !c.isTrustedProxy(ip) {
+		return peer
+	}
+	forwarded := c.Request.Header.Values("X-Forwarded-For")
+	if len(forwarded) == 0 {
+		if ip, err := netip.ParseAddr(strings.TrimSpace(c.Request.Header.Get("X-Real-IP"))); err == nil && ip.Zone() == "" {
+			return ip.Unmap().String()
+		}
+		return peer
+	}
+	// Start at the socket peer and walk back through only the trusted hops.
+	for i := len(forwarded) - 1; i >= 0; i-- {
+		value := forwarded[i]
+		for {
+			comma := strings.LastIndexByte(value, ',')
+			ip, err = netip.ParseAddr(strings.TrimSpace(value[comma+1:]))
+			if err != nil || ip.Zone() != "" {
+				return peer
+			}
+			peer = ip.Unmap().String()
+			if !c.isTrustedProxy(ip) {
+				return peer
+			}
+			if comma < 0 {
+				break
+			}
+			value = value[:comma]
+		}
+	}
+	return peer
+}
+
+func (c *Ctx) isTrustedProxy(ip netip.Addr) bool {
+	ip = ip.WithZone("")
+	for _, proxy := range c.trustedProxies {
+		if proxy.Contains(ip) || proxy.Contains(ip.Unmap()) {
+			return true
+		}
+	}
+	return false
 }
 
 // Bearer extracts the Bearer token from Authorization header.
@@ -499,9 +573,18 @@ func NewCtx(w http.ResponseWriter, r *http.Request) *Ctx {
 	}
 }
 
-// ResetWritten clears the written flag and status code so the context can
-// write a new response. Used by timeout middleware after the handler goroutine
-// exits with its writes suppressed, to allow the timeout response to be sent.
+// Clone copies the request context onto w and r. Changes to parameters and
+// store entries are isolated, but stored values themselves are shared.
+func (c *Ctx) Clone(w http.ResponseWriter, r *http.Request) *Ctx {
+	clone := *c
+	clone.Writer = w
+	clone.Request = r
+	clone.params = maps.Clone(c.params)
+	clone.store = maps.Clone(c.store)
+	return &clone
+}
+
+// ResetWritten clears response tracking. It does not undo any writes to Writer.
 func (c *Ctx) ResetWritten() {
 	c.written = false
 	c.statusCode = 0
@@ -514,6 +597,7 @@ func (c *Ctx) Reset(w http.ResponseWriter, r *http.Request) {
 	c.written = false
 	c.statusCode = 0
 	c.requestID = ""
+	c.trustedProxies = nil
 	// Clear params map
 	for k := range c.params {
 		delete(c.params, k)

@@ -1,9 +1,11 @@
 package tests
 
 import (
+	"mime"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -155,18 +157,19 @@ func TestStaticDirectoryTraversalPrevention(t *testing.T) {
 // Test content type headers
 func TestStaticContentTypes(t *testing.T) {
 	tmpDir := setupTestFiles(t)
-	
+
 	app := marten.New()
 	app.Use(middleware.Static(tmpDir))
 
 	tests := []struct {
-		path        string
-		contentType string
+		path         string
+		contentTypes []string
 	}{
-		{"/index.html", "text/html"},
-		{"/style.css", "text/css"},
-		{"/script.js", "text/javascript"},
-		{"/image.png", "image/png"},
+		{"/index.html", []string{"text/html"}},
+		{"/style.css", []string{"text/css"}},
+		// System MIME registries may use the older application/javascript type.
+		{"/script.js", []string{"text/javascript", "application/javascript"}},
+		{"/image.png", []string{"image/png"}},
 	}
 
 	for _, tt := range tests {
@@ -174,9 +177,10 @@ func TestStaticContentTypes(t *testing.T) {
 		rec := httptest.NewRecorder()
 		app.ServeHTTP(rec, req)
 
-		ct := rec.Header().Get("Content-Type")
-		if !strings.HasPrefix(ct, tt.contentType) {
-			t.Errorf("path %s: expected content-type %s, got %s", tt.path, tt.contentType, ct)
+		header := rec.Header().Get("Content-Type")
+		ct, _, err := mime.ParseMediaType(header)
+		if err != nil || !slices.Contains(tt.contentTypes, ct) {
+			t.Errorf("path %s: expected one of %v, got %q", tt.path, tt.contentTypes, header)
 		}
 	}
 }

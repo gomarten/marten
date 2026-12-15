@@ -2,7 +2,10 @@ package marten
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -14,10 +17,11 @@ import (
 // App is the core of Marten.
 type App struct {
 	*Router
-	pool       sync.Pool
-	onError    func(*Ctx, error)
-	onStart    []func()
-	onShutdown []func()
+	pool           sync.Pool
+	onError        func(*Ctx, error)
+	onStart        []func()
+	onShutdown     []func()
+	trustedProxies []netip.Prefix
 }
 
 // New creates a new Marten application.
@@ -61,17 +65,42 @@ func (a *App) SetTrailingSlash(mode TrailingSlashMode) {
 	a.Router.SetTrailingSlash(mode)
 }
 
+// SetTrustedProxies limits which peers may supply forwarding headers.
+// Pass IP addresses or CIDR ranges before serving requests. Calling this
+// method with no arguments uses the socket peer for every request.
+func (a *App) SetTrustedProxies(addresses ...string) error {
+	prefixes := make([]netip.Prefix, 0, len(addresses))
+	for _, address := range addresses {
+		if ip, err := netip.ParseAddr(address); err == nil && ip.Zone() == "" {
+			ip = ip.Unmap()
+			prefixes = append(prefixes, netip.PrefixFrom(ip, ip.BitLen()))
+			continue
+		}
+		prefix, err := netip.ParsePrefix(address)
+		if err != nil {
+			return fmt.Errorf("invalid trusted proxy %q: %w", address, err)
+		}
+		prefixes = append(prefixes, prefix.Masked())
+	}
+	a.trustedProxies = prefixes
+	return nil
+}
+
 // ServeHTTP implements http.Handler.
 func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c := a.pool.Get().(*Ctx)
 	c.Reset(w, r)
+	c.trustedProxies = a.trustedProxies
 	defer a.pool.Put(c)
 
 	handler, routeMw, allowed, redirect := a.lookupWithTrailingSlash(r.Method, r.URL.Path, c.params)
 
 	// Handle trailing slash redirect
 	if redirect != "" {
-		w.Header().Set("Location", redirect)
+		location := url.URL{Path: redirect, RawQuery: r.URL.RawQuery, ForceQuery: r.URL.ForceQuery}
+		// Preserve escaped path segments when they still describe the canonical path.
+		location.RawPath = "/" + strings.Trim(r.URL.EscapedPath(), "/")
+		w.Header().Set("Location", location.RequestURI())
 		w.WriteHeader(http.StatusMovedPermanently)
 		return
 	}
@@ -136,6 +165,7 @@ func (a *App) RunGraceful(addr string, timeout time.Duration) error {
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(quit)
 
 	select {
 	case err := <-done:

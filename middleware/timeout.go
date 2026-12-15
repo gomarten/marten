@@ -2,36 +2,30 @@ package middleware
 
 import (
 	"context"
+	"maps"
 	"net/http"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/gomarten/marten"
 )
 
-// Timeout returns a middleware that times out requests after d.
-// Uses TimeoutWithConfig internally.
+// Timeout returns a middleware that gives a handler up to d to respond.
 func Timeout(d time.Duration) marten.Middleware {
 	return TimeoutWithConfig(TimeoutConfig{Timeout: d})
 }
 
 // TimeoutConfig configures the timeout middleware.
 type TimeoutConfig struct {
-	// Timeout is the maximum duration allowed for a handler to complete.
 	Timeout time.Duration
-	// OnTimeout is called when the timeout fires. If nil, responds with
-	// 504 {"error":"request timeout"}.
+	// OnTimeout writes the timeout response when no final status has been sent.
+	// The default is a 504 JSON response.
 	OnTimeout func(c *marten.Ctx) error
 }
 
-// TimeoutWithConfig returns a timeout middleware with custom configuration.
-//
-// The handler runs in its own goroutine. c.Writer is replaced with a
-// timeoutWriter that drops all writes once claim() is called by the timeout
-// path. After claiming, the middleware drains the done channel — waiting for
-// the handler goroutine to exit — before writing the timeout response to the
-// original ResponseWriter. This guarantees there is never concurrent access
-// to the underlying ResponseWriter from two goroutines.
+// TimeoutWithConfig cancels the handler context at the deadline. If the
+// handler has already started its response, its status stays on the wire.
+// Handlers should observe cancellation to stop their own work promptly.
 func TimeoutWithConfig(cfg TimeoutConfig) marten.Middleware {
 	if cfg.OnTimeout == nil {
 		cfg.OnTimeout = func(c *marten.Ctx) error {
@@ -41,96 +35,124 @@ func TimeoutWithConfig(cfg TimeoutConfig) marten.Middleware {
 
 	return func(next marten.Handler) marten.Handler {
 		return func(c *marten.Ctx) error {
-			ctx, cancel := context.WithTimeout(c.Request.Context(), cfg.Timeout)
+			ctx, cancel := context.WithTimeout(c.Context(), cfg.Timeout)
 			defer cancel()
 
-			c.Request = c.Request.WithContext(ctx)
-
-			// tw intercepts the handler goroutine's ResponseWriter access.
-			// claim() makes all further Write/WriteHeader calls no-ops so
-			// the goroutine can safely finish without touching the wire.
-			origWriter := c.Writer
-			tw := &timeoutWriter{ResponseWriter: origWriter}
-			c.Writer = tw
-
-			type result struct{ err error }
-			done := make(chan result, 1)
-
+			original := c.Writer
+			w := &timeoutWriter{
+				writer: original, header: original.Header().Clone(), ctx: ctx,
+				committed: c.Written(), status: c.StatusCode(),
+			}
+			// The application can reuse its pooled context once the response ends,
+			// even if a handler ignores cancellation and continues running.
+			worker := c.Clone(w, c.Request.Clone(ctx))
+			done := make(chan error, 1)
 			go func() {
-				err := func() (e error) {
-					defer func() {
-						if r := recover(); r != nil {
-							e = c.JSON(http.StatusInternalServerError, marten.E("internal error"))
-						}
-					}()
-					return next(c)
+				var err error
+				defer func() {
+					if recover() != nil {
+						err = worker.JSON(http.StatusInternalServerError, marten.E("internal error"))
+					}
+					done <- err
 				}()
-				done <- result{err}
+				err = next(worker)
 			}()
 
 			select {
-			case res := <-done:
-				// Handler finished before the deadline — restore writer and return.
-				c.Writer = origWriter
-				return res.err
-
+			case err := <-done:
+				if ctx.Err() == nil {
+					header := original.Header()
+					clear(header)
+					maps.Copy(header, w.header)
+					*c = *worker
+					c.Writer = original
+					return err
+				}
 			case <-ctx.Done():
-				// Drop the handler goroutine's write slot so any in-flight or
-				// future write through tw becomes a no-op.
-				tw.claim()
-
-				// IMPORTANT: wait for the goroutine to finish BEFORE writing
-				// to origWriter. This is the only way to guarantee zero
-				// concurrent access to the underlying ResponseWriter.
-				<-done
-
-				// Now we own origWriter exclusively — write the timeout response.
-				// Reset c.written so the timeout handler can write freely even
-				// if the handler goroutine already set it (those writes were
-				// dropped by tw and never reached origWriter).
-				c.Writer = origWriter
-				c.ResetWritten()
-				return cfg.OnTimeout(c)
 			}
+
+			if status := w.detach(); status != 0 {
+				// Record the status for outer middleware without writing it again.
+				c.Writer = w
+				c.Status(status)
+				c.Writer = original
+				return nil
+			}
+			c.Request = c.Request.WithContext(ctx)
+			return cfg.OnTimeout(c)
 		}
 	}
 }
 
-// timeoutWriter wraps http.ResponseWriter. Once claim() is called every
-// subsequent Write and WriteHeader is silently discarded, eliminating
-// data races between a slow handler goroutine and the timeout path.
 type timeoutWriter struct {
-	http.ResponseWriter
-	claimed int32 // accessed atomically; 1 = timeout path has won
+	mu        sync.Mutex
+	writer    http.ResponseWriter
+	header    http.Header
+	ctx       context.Context
+	committed bool
+	status    int
 }
 
-// claim marks this writer as owned by the timeout path.
-// Returns true on the first call, false on every subsequent call.
-func (tw *timeoutWriter) claim() bool {
-	return atomic.CompareAndSwapInt32(&tw.claimed, 0, 1)
+func (w *timeoutWriter) Header() http.Header { return w.header }
+
+func (w *timeoutWriter) WriteHeader(code int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.writer != nil && w.ctx.Err() == nil {
+		w.writeHeader(code)
+	}
 }
 
-func (tw *timeoutWriter) isClaimed() bool {
-	return atomic.LoadInt32(&tw.claimed) != 0
+func (w *timeoutWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.writer == nil || w.ctx.Err() != nil {
+		return 0, http.ErrHandlerTimeout
+	}
+	if !w.committed {
+		w.copyHeaders()
+		w.committed = true
+		w.status = http.StatusOK
+	}
+	return w.writer.Write(p)
 }
 
-// WriteHeader is a no-op after claim() has been called.
-func (tw *timeoutWriter) WriteHeader(code int) {
-	if tw.isClaimed() {
+func (w *timeoutWriter) FlushError() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.writer == nil || w.ctx.Err() != nil {
+		return http.ErrHandlerTimeout
+	}
+	if !w.committed {
+		w.writeHeader(http.StatusOK)
+	}
+	return http.NewResponseController(w.writer).Flush()
+}
+
+func (w *timeoutWriter) Flush() { _ = w.FlushError() }
+
+func (w *timeoutWriter) writeHeader(code int) {
+	if w.committed {
 		return
 	}
-	tw.ResponseWriter.WriteHeader(code)
-}
-
-// Write is a no-op after claim() has been called.
-func (tw *timeoutWriter) Write(b []byte) (int, error) {
-	if tw.isClaimed() {
-		return len(b), nil
+	w.copyHeaders()
+	w.writer.WriteHeader(code)
+	if code >= 200 || code == http.StatusSwitchingProtocols {
+		w.committed = true
+		w.status = code
 	}
-	return tw.ResponseWriter.Write(b)
 }
 
-// Header returns the underlying header map (always accessible).
-func (tw *timeoutWriter) Header() http.Header {
-	return tw.ResponseWriter.Header()
+func (w *timeoutWriter) copyHeaders() {
+	header := w.writer.Header()
+	clear(header)
+	maps.Copy(header, w.header.Clone())
+}
+
+// Once detached, the worker can no longer reach the server's response writer.
+func (w *timeoutWriter) detach() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.writer = nil
+	return w.status
 }

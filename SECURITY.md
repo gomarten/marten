@@ -4,14 +4,15 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.1.x   | :white_check_mark: |
+| 1.0.x   | Yes, upon release |
+| 0.1.x   | Yes until 1.0.0 is published |
 
 ## Reporting a Vulnerability
 
 If you discover a security vulnerability in Marten, please report it responsibly:
 
 1. **Do not** open a public GitHub issue
-2. Email security concerns to the maintainers
+2. Use **Report a vulnerability** in the [GitHub Security Advisories page](https://github.com/gomarten/marten/security/advisories) when private reporting is enabled
 3. Include a detailed description of the vulnerability
 4. Provide steps to reproduce if possible
 
@@ -26,4 +27,5 @@ When using Marten:
 - Use the `RateLimit` middleware to prevent abuse
 - Validate and sanitize all user input
 - Use `BodyLimit` middleware to prevent large payload attacks
-- Keep Marten and Go updated to the latest versions
+- Use `SetTrustedProxies` before basing rate limits or access decisions on client IPs
+- Serve static files from a directory you control and run a supported Go release in production

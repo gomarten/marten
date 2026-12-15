@@ -3,73 +3,79 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
 
 jobs:
   test:
-    runs-on: ubuntu-latest
     strategy:
       matrix:
-        go-version: ['1.21', '1.22', '1.23']
-
+        include:
+          - {os: ubuntu-latest, go-version: '1.22.x'}
+          - {os: ubuntu-latest, go-version: '1.26.x'}
+          - {os: ubuntu-latest, go-version: '1.27.x'}
+          - {os: windows-latest, go-version: '1.27.x'}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - uses: actions/setup-go@v5
         with:
           go-version: ${{ matrix.go-version }}
+          cache-dependency-path: |
+            go.mod
+            tests/go.mod
 
       - name: Verify dependencies
+        env:
+          GOWORK: 'off'
         run: go mod verify
 
-      - name: Build
-        run: go build -v ./...
-
-      - name: Run tests
+      - name: Build and vet
         run: |
-          cd tests
-          go test -v -race ./...
+          go build ./...
+          go vet ./... ./tests/...
+
+      - name: Set up the Windows race detector compiler
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          install: mingw-w64-ucrt-x86_64-gcc
+
+      - name: Race tests and coverage on Linux
+        if: runner.os == 'Linux'
+        run: go test -race -coverpkg=github.com/gomarten/marten,github.com/gomarten/marten/middleware -coverprofile=tests/coverage.out ./tests/...
+
+      - name: Race tests on Windows
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        env:
+          CGO_ENABLED: '1'
+        run: go test -race ./tests/...
 
       - name: Upload coverage
-        if: matrix.go-version == '1.22'
+        if: runner.os == 'Linux' && matrix.go-version == '1.27.x'
         uses: codecov/codecov-action@v4
         with:
           files: tests/coverage.out
           fail_ci_if_error: false
         continue-on-error: true
 
-  lint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.22'
-
-      - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@v4
-        with:
-          version: latest
-
   build-examples:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - uses: actions/setup-go@v5
         with:
-          go-version: '1.22'
+          go-version: '1.22.x'
+          cache-dependency-path: go.mod
 
-      - name: Build examples
+      - name: Build examples against this checkout
         run: |
-          for dir in examples/*/; do
-            echo "Building $dir"
-            cd "$dir"
-            go build -v .
-            cd ../..
+          export GOWORK="$RUNNER_TEMP/examples.work"
+          go work init "$PWD" "$PWD"/examples/*/
+          for example in examples/*/; do
+            go build -o "$RUNNER_TEMP/$(basename "$example")" "./$example"
           done

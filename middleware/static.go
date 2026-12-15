@@ -5,9 +5,11 @@ import (
 	"html"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/gomarten/marten"
@@ -69,26 +71,29 @@ func StaticWithConfig(cfg StaticConfig) marten.Middleware {
 			}
 
 			// Get the file path
-			path := c.Path()
+			urlPath := c.Path()
+			relativePath := urlPath
 
 			// Strip prefix if configured
 			if cfg.Prefix != "" {
-				if !strings.HasPrefix(path, cfg.Prefix) {
+				if !strings.HasPrefix(relativePath, cfg.Prefix) ||
+					(!strings.HasSuffix(cfg.Prefix, "/") && len(relativePath) > len(cfg.Prefix) && relativePath[len(cfg.Prefix)] != '/') {
 					return next(c)
 				}
-				path = strings.TrimPrefix(path, cfg.Prefix)
+				relativePath = strings.TrimPrefix(relativePath, cfg.Prefix)
 			}
 
-			// Security: prevent directory traversal
-			if strings.Contains(path, "..") {
+			// URL paths use slashes on every platform, including Windows.
+			for _, segment := range strings.Split(relativePath, "/") {
+				if segment == ".." || strings.Contains(segment, `\`) {
+					return next(c)
+				}
+			}
+			name := filepath.FromSlash(path.Clean(strings.TrimLeft(relativePath, "/")))
+			if !filepath.IsLocal(name) {
 				return next(c)
 			}
-
-			// Build full file path
-			filePath := filepath.Join(cfg.Root, filepath.Clean(path))
-
-			// Check if file exists
-			stat, err := os.Stat(filePath)
+			file, err := openStaticFile(cfg.Root, name)
 			if err != nil {
 				if os.IsNotExist(err) {
 					if cfg.NotFoundHandler != nil {
@@ -98,18 +103,28 @@ func StaticWithConfig(cfg StaticConfig) marten.Middleware {
 				}
 				return next(c)
 			}
+			defer file.Close()
+			stat, err := file.Stat()
+			if err != nil {
+				return c.ServerError("failed to stat file")
+			}
 
 			// Handle directories
 			if stat.IsDir() {
 				// Try index file
-				indexPath := filepath.Join(filePath, cfg.Index)
-				if indexStat, err := os.Stat(indexPath); err == nil && !indexStat.IsDir() {
-					return serveFile(c, indexPath, cfg)
+				if filepath.IsLocal(cfg.Index) {
+					index, err := openStaticFile(cfg.Root, filepath.Join(name, cfg.Index))
+					if err == nil {
+						defer index.Close()
+						if info, err := index.Stat(); err == nil && info.Mode().IsRegular() {
+							return serveFile(c, index, info, cfg)
+						}
+					}
 				}
 
 				// Directory browsing
 				if cfg.Browse {
-					return serveDirListing(c, filePath, path)
+					return serveDirListing(c, file, urlPath, cfg.Prefix)
 				}
 
 				// No index and browsing disabled
@@ -120,26 +135,18 @@ func StaticWithConfig(cfg StaticConfig) marten.Middleware {
 			}
 
 			// Serve the file
-			return serveFile(c, filePath, cfg)
+			if !stat.Mode().IsRegular() {
+				return next(c)
+			}
+			return serveFile(c, file, stat, cfg)
 		}
 	}
 }
 
 // serveFile serves a single file with proper headers.
-func serveFile(c *marten.Ctx, filePath string, cfg StaticConfig) error {
-	file, err := os.Open(filePath)
-	if err != nil {
-		return c.ServerError("failed to open file")
-	}
-	defer file.Close()
-
-	stat, err := file.Stat()
-	if err != nil {
-		return c.ServerError("failed to stat file")
-	}
-
+func serveFile(c *marten.Ctx, file *os.File, stat os.FileInfo, cfg StaticConfig) error {
 	// Set content type based on extension
-	ext := filepath.Ext(filePath)
+	ext := filepath.Ext(file.Name())
 	contentType := mime.TypeByExtension(ext)
 	if contentType == "" {
 		contentType = "application/octet-stream"
@@ -183,11 +190,12 @@ func serveFile(c *marten.Ctx, filePath string, cfg StaticConfig) error {
 }
 
 // serveDirListing serves a directory listing.
-func serveDirListing(c *marten.Ctx, dirPath, urlPath string) error {
-	entries, err := os.ReadDir(dirPath)
+func serveDirListing(c *marten.Ctx, dir *os.File, urlPath, prefix string) error {
+	entries, err := dir.ReadDir(-1)
 	if err != nil {
 		return c.ServerError("failed to read directory")
 	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 
 	// Escape HTML to prevent XSS
 	escapedPath := html.EscapeString(urlPath)
@@ -214,12 +222,12 @@ func serveDirListing(c *marten.Ctx, dirPath, urlPath string) error {
 	<ul>`
 
 	// Add parent directory link if not root
-	if urlPath != "/" {
-		parentPath := path.Dir(urlPath)
+	if path.Clean(urlPath) != "/" && path.Clean(urlPath) != path.Clean(prefix) {
+		parentPath := path.Dir(path.Clean(urlPath))
 		if parentPath == "." {
 			parentPath = "/"
 		}
-		htmlContent += `<li><a href="` + parentPath + `" class="dir">../</a></li>`
+		htmlContent += `<li><a href="` + staticHref(parentPath) + `" class="dir">../</a></li>`
 	}
 
 	// Add entries
@@ -227,11 +235,11 @@ func serveDirListing(c *marten.Ctx, dirPath, urlPath string) error {
 		name := entry.Name()
 		escapedName := html.EscapeString(name)
 		info, _ := entry.Info()
-		
+
 		if entry.IsDir() {
 			// Use path.Join for URL construction (not filepath.Join which uses OS separators)
 			dirURL := path.Join(urlPath, name) + "/"
-			htmlContent += `<li><a href="` + dirURL + `" class="dir">` + escapedName + `/</a></li>`
+			htmlContent += `<li><a href="` + staticHref(dirURL) + `" class="dir">` + escapedName + `/</a></li>`
 		} else {
 			size := ""
 			if info != nil {
@@ -239,7 +247,7 @@ func serveDirListing(c *marten.Ctx, dirPath, urlPath string) error {
 			}
 			// Use path.Join for URL construction
 			fileURL := path.Join(urlPath, name)
-			htmlContent += `<li><a href="` + fileURL + `">` + escapedName + `</a><span class="size">` + size + `</span></li>`
+			htmlContent += `<li><a href="` + staticHref(fileURL) + `">` + escapedName + `</a><span class="size">` + size + `</span></li>`
 		}
 	}
 
@@ -247,7 +255,16 @@ func serveDirListing(c *marten.Ctx, dirPath, urlPath string) error {
 </body>
 </html>`
 
+	if c.Method() == http.MethodHead {
+		c.Header("Content-Type", "text/html; charset=utf-8").Status(http.StatusOK)
+		return nil
+	}
 	return c.HTML(http.StatusOK, htmlContent)
+}
+
+func staticHref(name string) string {
+	u := url.URL{Path: "/" + strings.TrimLeft(name, "/")}
+	return html.EscapeString(u.EscapedPath())
 }
 
 // formatSize formats file size in human-readable format.

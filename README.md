@@ -34,6 +34,8 @@ Marten is a lightweight HTTP framework built entirely on Go's standard library. 
 
 ## Installation
 
+Marten requires Go 1.22 or newer.
+
 ```bash
 go get github.com/gomarten/marten
 ```
@@ -186,6 +188,18 @@ for _, r := range app.Routes() {
     fmt.Printf("%s %s\n", r.Method, r.Path)
 }
 ```
+
+Register routes and middleware before serving requests. Marten matches literal
+segments before parameters and wildcards. Register `HEAD` and `OPTIONS` routes
+explicitly when your app handles those methods. CORS middleware can handle
+`OPTIONS` requests for you.
+
+### Client IP behind a proxy
+
+Before using client IPs for rate limiting or access decisions, call
+`app.SetTrustedProxies` with the IP addresses or CIDR ranges of your proxies.
+For a server that accepts requests directly, call `app.SetTrustedProxies()` to
+use the socket peer alone. See the [upgrade guide](UPGRADING.md) for details.
 
 ## Benchmarks
 

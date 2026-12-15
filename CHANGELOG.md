@@ -2,6 +2,24 @@
 
 All notable changes to Marten.
 
+## [1.0.0] - Unreleased
+
+First stable release of the `marten` and `middleware` packages. See the
+[upgrade guide](UPGRADING.md) for behavior changes from v0.1.4.
+
+### Added
+
+- `App.SetTrustedProxies` limits which proxy addresses can supply forwarding headers.
+
+### Fixed
+
+- Route middleware is scoped to the HTTP method. Strict trailing-slash mode supports both route spellings, redirects preserve query strings, and `405` responses list allowed methods in a consistent order.
+- Gzip headers are set before the final response starts. Compression honors encoding preferences and uses the configured compression level.
+- Timeout can finish an uncommitted response at the deadline while the handler winds down. A response that has already started keeps its original status.
+- Body-limit middleware recognizes over-limit errors returned from `Bind`, including on streamed requests.
+- Static files are opened within the serving root. Directory listings honor the mount prefix and escape links.
+- CI builds examples against the source under test and collects framework coverage while running the race detector.
+
 ## [0.1.4] - 2026-06-07
 
 ### Added

@@ -13,8 +13,13 @@ type node struct {
 	children []*node
 	param    *node
 	wildcard *node
-	handlers map[string]Handler
-	mw       []Middleware
+	handlers map[string]routeHandler
+	exact    [2]map[string]routeHandler
+}
+
+type routeHandler struct {
+	handler    Handler
+	middleware []Middleware
 }
 
 // Router handles HTTP routing with a radix tree.
@@ -40,9 +45,7 @@ const (
 // NewRouter creates a new router.
 func NewRouter() *Router {
 	return &Router{
-		root: &node{
-			handlers: make(map[string]Handler),
-		},
+		root: &node{},
 		notFound: func(c *Ctx) error {
 			_ = c.Text(http.StatusNotFound, "Not Found")
 			return nil
@@ -77,10 +80,17 @@ func (r *Router) Handle(method, path string, h Handler, mw ...Middleware) {
 	}
 
 	if current.handlers == nil {
-		current.handlers = make(map[string]Handler)
+		current.handlers = make(map[string]routeHandler)
 	}
-	current.handlers[method] = h
-	current.mw = mw
+	// Keep the latest registration for normalized matching, and retain both
+	// spellings for strict matching even if the mode changes after registration.
+	entry := routeHandler{handler: h, middleware: mw}
+	current.handlers[method] = entry
+	slash := slashIndex(path)
+	if current.exact[slash] == nil {
+		current.exact[slash] = make(map[string]routeHandler)
+	}
+	current.exact[slash][method] = entry
 }
 
 // GET registers a GET route.
@@ -152,8 +162,20 @@ func (r *Router) collectRoutes(n *node, path string, routes *[]Route) {
 		currentPath = "/"
 	}
 
-	for method := range n.handlers {
-		*routes = append(*routes, Route{Method: method, Path: currentPath})
+	if r.trailingSlash == TrailingSlashStrict {
+		for slash, handlers := range n.exact {
+			routePath := currentPath
+			if slash == 1 && currentPath != "/" {
+				routePath += "/"
+			}
+			for method := range handlers {
+				*routes = append(*routes, Route{Method: method, Path: routePath})
+			}
+		}
+	} else {
+		for method := range n.handlers {
+			*routes = append(*routes, Route{Method: method, Path: currentPath})
+		}
 	}
 
 	for _, child := range n.children {
@@ -197,6 +219,20 @@ func (n *node) findOrCreateWithConflictCheck(segment, fullPath string) *node {
 	return child
 }
 
+func slashIndex(path string) int {
+	if len(path) > 1 && strings.HasSuffix(path, "/") {
+		return 1
+	}
+	return 0
+}
+
+func (r *Router) routeHandlers(n *node, path string) map[string]routeHandler {
+	if r.trailingSlash == TrailingSlashStrict {
+		return n.exact[slashIndex(path)]
+	}
+	return n.handlers
+}
+
 func (r *Router) lookup(method string, path string, params map[string]string) (Handler, []Middleware, []string) {
 	parts := splitPath(path)
 	current := r.root
@@ -233,33 +269,39 @@ func (r *Router) lookup(method string, path string, params map[string]string) (H
 	}
 
 	// Check if we have a handler at current node
-	if h, ok := current.handlers[method]; ok {
-		return h, current.mw, nil
+	handlers := r.routeHandlers(current, path)
+	if entry, ok := handlers[method]; ok {
+		return entry.handler, entry.middleware, nil
 	}
 
 	// If no handler but we have a wildcard child, try matching with empty wildcard
 	if current.wildcard != nil {
 		wildcardName := current.wildcard.path[1:]
 		params[wildcardName] = ""
-		if h, ok := current.wildcard.handlers[method]; ok {
-			return h, current.wildcard.mw, nil
+		wildcardHandlers := r.routeHandlers(current.wildcard, path)
+		if entry, ok := wildcardHandlers[method]; ok {
+			return entry.handler, entry.middleware, nil
 		}
-		// Check for allowed methods on wildcard
-		if len(current.wildcard.handlers) > 0 {
-			allowed := make([]string, 0, len(current.wildcard.handlers))
-			for m := range current.wildcard.handlers {
+		allowed := make([]string, 0, len(handlers)+len(wildcardHandlers))
+		for m := range wildcardHandlers {
+			if _, exists := handlers[m]; !exists {
 				allowed = append(allowed, m)
 			}
-			return nil, nil, allowed
 		}
+		for m := range handlers {
+			allowed = append(allowed, m)
+		}
+		sort.Strings(allowed)
+		return nil, nil, allowed
 	}
 
 	// Path matched but method didn't - collect allowed methods
-	if len(current.handlers) > 0 {
-		allowed := make([]string, 0, len(current.handlers))
-		for m := range current.handlers {
+	if len(handlers) > 0 {
+		allowed := make([]string, 0, len(handlers))
+		for m := range handlers {
 			allowed = append(allowed, m)
 		}
+		sort.Strings(allowed)
 		return nil, nil, allowed
 	}
 
@@ -269,34 +311,11 @@ func (r *Router) lookup(method string, path string, params map[string]string) (H
 // lookupWithTrailingSlash tries to find a route, applying trailing slash policy.
 // Returns: handler, middleware, allowed methods, redirect path (if should redirect)
 func (r *Router) lookupWithTrailingSlash(method string, path string, params map[string]string) (Handler, []Middleware, []string, string) {
-	hasTrailingSlash := len(path) > 1 && strings.HasSuffix(path, "/")
-
-	// In strict mode, a path with a trailing slash never matches a route registered
-	// without one (splitPath normalises both the same way, so we just return not found).
-	if r.trailingSlash == TrailingSlashStrict && hasTrailingSlash {
-		return nil, nil, nil, ""
-	}
-
-	// Lookup with (normalised) path.
 	h, mw, allowed := r.lookup(method, path, params)
-
-	if h != nil {
-		// Found a handler — redirect if configured and path had a trailing slash.
-		if r.trailingSlash == TrailingSlashRedirect && hasTrailingSlash {
-			return nil, nil, nil, strings.TrimSuffix(path, "/")
-		}
-		return h, mw, allowed, ""
+	if r.trailingSlash == TrailingSlashRedirect && slashIndex(path) == 1 && (h != nil || len(allowed) > 0) {
+		return nil, nil, nil, "/" + strings.Trim(path, "/")
 	}
-
-	// Path exists but wrong method — apply redirect policy before returning 405.
-	if len(allowed) > 0 {
-		if r.trailingSlash == TrailingSlashRedirect && hasTrailingSlash {
-			return nil, nil, nil, strings.TrimSuffix(path, "/")
-		}
-		return nil, nil, allowed, ""
-	}
-
-	return nil, nil, nil, ""
+	return h, mw, allowed, ""
 }
 
 func splitPath(path string) []string {

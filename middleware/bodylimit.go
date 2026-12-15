@@ -8,68 +8,52 @@ import (
 	"github.com/gomarten/marten"
 )
 
-// Size constants
 const (
 	KB int64 = 1024
 	MB int64 = 1024 * KB
 	GB int64 = 1024 * MB
 )
 
-// BodyLimit returns a middleware that limits request body size.
-// It checks Content-Length first (when available), then enforces the limit
-// during the actual read so chunked-encoded bodies are covered too.
-// When the limit is exceeded during a read, the handler receives a
-// *bodyTooLargeError from io.ReadAll / json.Decode; BodyLimit catches that
-// error on the way back out and responds with 413 before it reaches OnError.
+// BodyLimit caps bytes read from the request body. An oversized known
+// Content-Length or a body-limit error returned by the handler becomes a 413.
 func BodyLimit(maxSize int64) marten.Middleware {
 	return func(next marten.Handler) marten.Handler {
 		return func(c *marten.Ctx) error {
-			// Fast path: Content-Length is known and already over limit.
 			if c.Request.ContentLength > maxSize {
-				return c.JSON(http.StatusRequestEntityTooLarge, marten.E("request body too large"))
+				return bodyTooLarge(c)
 			}
-
-			// Wrap body to enforce limit during streaming reads.
-			c.Request.Body = &limitedReader{
-				reader:  c.Request.Body,
-				maxSize: maxSize,
+			if c.Request.Body != nil {
+				c.Request.Body = limitedBody{http.MaxBytesReader(c.Writer, c.Request.Body, maxSize)}
 			}
 
 			err := next(c)
-
-			// If the handler returned a bodyTooLargeError (from a read inside
-			// the handler) and the response hasn't been written yet, send 413.
-			var tooLarge *bodyTooLargeError
-			if errors.As(err, &tooLarge) && !c.Written() {
-				return c.JSON(http.StatusRequestEntityTooLarge, marten.E("request body too large"))
+			var limit *http.MaxBytesError
+			if errors.As(err, &limit) && !c.Written() {
+				return bodyTooLarge(c)
 			}
-
 			return err
 		}
 	}
 }
 
-type limitedReader struct {
-	reader  io.ReadCloser
-	maxSize int64
-	read    int64
+func bodyTooLarge(c *marten.Ctx) error {
+	return c.JSON(http.StatusRequestEntityTooLarge, marten.E("request body too large"))
 }
 
-func (r *limitedReader) Read(p []byte) (int, error) {
-	n, err := r.reader.Read(p)
-	r.read += int64(n)
-	if r.read > r.maxSize {
-		return n, &bodyTooLargeError{}
+type limitedBody struct{ io.ReadCloser }
+
+func (r limitedBody) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if limit, exceeded := err.(*http.MaxBytesError); exceeded {
+		// A decoder may accept a complete value delivered with a read error.
+		// Once this read exceeds the limit, return the error on its own.
+		return 0, bodyLimitError{limit}
 	}
 	return n, err
 }
 
-func (r *limitedReader) Close() error {
-	return r.reader.Close()
-}
+type bodyLimitError struct{ limit *http.MaxBytesError }
 
-type bodyTooLargeError struct{}
+func (e bodyLimitError) Error() string { return "request body too large" }
 
-func (e *bodyTooLargeError) Error() string {
-	return "request body too large"
-}
+func (e bodyLimitError) Unwrap() error { return e.limit }

@@ -2,6 +2,7 @@ package marten
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -37,25 +38,23 @@ func (g *Group) Group(prefix string, mw ...Middleware) *Group {
 		prefix = strings.TrimSuffix(prefix, "/")
 	}
 	return &Group{
-		prefix:     g.prefix + prefix,
-		middleware: append(g.middleware, mw...),
+		prefix: g.prefix + prefix,
+		// Each child owns its slice so registering a sibling cannot change it.
+		middleware: slices.Concat(g.middleware, mw),
 		router:     g.router,
 	}
 }
 
 // Handle registers a route within the group.
 func (g *Group) Handle(method, path string, h Handler, mw ...Middleware) {
-	// Create new slice to avoid mutating original
-	combined := make([]Middleware, 0, len(g.middleware)+len(mw))
-	combined = append(combined, g.middleware...)
-	combined = append(combined, mw...)
-	
+	combined := slices.Concat(g.middleware, mw)
+
 	// Ensure path starts with / when combining with prefix
 	fullPath := g.prefix + path
 	if !strings.HasPrefix(path, "/") && g.prefix != "" {
 		fullPath = g.prefix + "/" + path
 	}
-	
+
 	g.router.Handle(method, fullPath, h, combined...)
 }
 

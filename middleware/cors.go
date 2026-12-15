@@ -44,7 +44,7 @@ func CORS(cfg CORSConfig) marten.Middleware {
 			origin := c.Request.Header.Get("Origin")
 
 			// Set Vary header for proper caching
-			c.Header("Vary", "Origin")
+			c.Writer.Header().Add("Vary", "Origin")
 
 			allowed := false
 			for _, o := range cfg.AllowOrigins {
